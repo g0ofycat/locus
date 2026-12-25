@@ -1,5 +1,10 @@
 #pragma once
 
+// Sessions require an authenticated ECDH+PSK handshake (LOCUS_PSK) before any
+// MSG_* frame. Every frame has a monotonically increasing seq (network byte order)
+// starting at 1; the peer rejects duplicates/out-of-order frames. The entire
+// 23-byte header is AEAD AAD.
+
 // -- SCHEMAS: --
 
 // MSG_CHAT      -> username\0message\0
@@ -45,9 +50,12 @@
 //--============
 
 #define HEADER_SIZE (sizeof(msg_t))
+#define MSG_LEN_OFFSET 20 // offsetof(msg_t, len)
 
-#define MAX_PAYLOAD    4096 // bytes
-#define MAX_USERNAME   32   // chars
+#define MAX_PAYLOAD    4096            // max decompressed application payload (bytes)
+#define WIRE_EXTRA     128             // headroom for incompressible zstd frames
+#define MAX_WIRE_PAYLOAD (MAX_PAYLOAD + WIRE_EXTRA)
+#define MAX_USERNAME   32              // chars
 #define MAX_SESSION_ID 64   // len
 
 //--============
@@ -64,7 +72,7 @@ typedef enum __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
 	uint64_t timestamp; // timestamp: unix epoch ms, from server
 	uint64_t id;        // id: msg_id
-	uint32_t seq;       // seq: message sequence #; client sends 0
+	uint32_t seq;       // seq: message sequence # (1-based, network byte order)
 	uint16_t len;       // len: payload (Bytes, MSB)
 	uint8_t type;       // type: current opcode
 	char payload[];

@@ -56,6 +56,9 @@ target_include_directories(locus_server PRIVATE
 	src/client/rendering
 )
 
+target_compile_definitions(locus_server PRIVATE
+	LOCUS_WEB_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/files/webpage")
+
 target_link_libraries(locus_server PRIVATE ${LOCUS_PLATFORM_LIBRARIES} ${LOCUS_ZSTD_TARGET} Mongoose)
 
 add_executable(locus_client
@@ -90,5 +93,8 @@ target_include_directories(locus_client PRIVATE
 	src/client/input
 	src/client/rendering
 )
+
+target_compile_definitions(locus_client PRIVATE
+	LOCUS_WEB_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/src/protocol/files/webpage")
 
 target_link_libraries(locus_client PRIVATE ${LOCUS_PLATFORM_LIBRARIES} ${LOCUS_ZSTD_TARGET} Mongoose)

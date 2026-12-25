@@ -15,6 +15,10 @@
 // -- PUBLIC
 //--============
 
+/// @brief Acquire/release the state + render mutex
+void render_lock(client_state_t *c);
+void render_unlock(client_state_t *c);
+
 /// @brief Enter raw terminal mode, draw initial UI chrome
 /// @param c: Client state
 void render_init(client_state_t *c);

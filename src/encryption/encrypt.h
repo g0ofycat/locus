@@ -38,7 +38,15 @@ size_t encrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 /// @param dstCapacity: Size of destination buffer
 /// @param aad
 /// @param aad_len
-/// @return size_t: Size of decrypted output, 0 on error or auth failure
+/// @return size_t: Size of decrypted output, (size_t)-1 on error or auth failure
 size_t decrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 		void *dst, size_t dstCapacity,
 		const void *aad, size_t aad_len);
+
+/// @brief Fill a buffer with cryptographically secure random bytes
+/// @return 1 on success, 0 on failure
+int secure_random(void *dst, size_t len);
+
+/// @brief Constant-time byte buffer comparison
+/// @return 1 if equal, 0 otherwise
+int ct_equal(const void *a, const void *b, size_t len);

@@ -27,7 +27,7 @@ typedef enum {
 } cmd_type_t;
 
 typedef struct {
-	char arg[MAX_USERNAME];    // CMD_TYPE_RENAME
+	char arg[INPUT_BUF_SIZE];  // CMD_TYPE_RENAME / CMD_TYPE_UPLOAD
 	char msg[INPUT_BUF_SIZE];  // CMD_TYPE_REPLY message body
 	uint64_t reply_id;         // CMD_TYPE_REPLY target id
 	cmd_type_t type;

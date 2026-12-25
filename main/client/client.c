@@ -103,8 +103,16 @@ int main(int argc, char **argv) {
 		port = (uint16_t)parsed;
 	}
 
+	const char *psk = getenv("LOCUS_PSK");
+	if (!psk || psk[0] == '\0')
+	{
+		fprintf(stderr, "[client]: LOCUS_PSK must be set to the shared handshake secret\n");
+		return 1;
+	}
+
 	client_state_t c;
-	if (client_connect(&c, host, port, username) != MSG_OK)
+	if (client_connect(&c, host, port, username,
+				(const uint8_t *)psk, strlen(psk)) != MSG_OK)
 		return 1;
 
 	if (!webpage_proxy_init())

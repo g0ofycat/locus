@@ -13,12 +13,13 @@
 #include "render.h"
 
 #include "../../parser/message_parser.hpp"
+#include "../../utils/text_sanitize.h"
 
 //--============
 // -- PRIVATE
 //--============
 
-static void render_lock(client_state_t *c) {
+void render_lock(client_state_t *c) {
 #ifdef _WIN32
 	WaitForSingleObject(c->render_mutex, INFINITE);
 #else
@@ -26,7 +27,7 @@ static void render_lock(client_state_t *c) {
 #endif
 }
 
-static void render_unlock(client_state_t *c) {
+void render_unlock(client_state_t *c) {
 #ifdef _WIN32
 	ReleaseMutex(c->render_mutex);
 #else
@@ -57,24 +58,6 @@ static int terminal_width(client_state_t *c) {
 		return size.ws_col;
 #endif
 	return 80;
-}
-
-static void sanitize_terminal_text(char *dst, size_t dst_size, const char *src)
-{
-	size_t j = 0;
-	if (dst_size == 0)
-		return;
-	if (!src) {
-		dst[0] = '\0';
-		return;
-	}
-	for (size_t i = 0; src[i] != '\0' && j + 1 < dst_size; i++) {
-		unsigned char ch = (unsigned char)src[i];
-		if (ch < 0x20 || ch == 0x7F)
-			continue;
-		dst[j++] = (char)ch;
-	}
-	dst[j] = '\0';
 }
 
 /// @brief Get current time as [HH:MM] string

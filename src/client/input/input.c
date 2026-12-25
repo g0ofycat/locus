@@ -4,6 +4,7 @@
 
 #include "input.h"
 #include "../rendering/render.h"
+#include "../../utils/text_sanitize.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -48,14 +49,17 @@ static void dispatch(client_state_t *c, cmd_t *cmd)
 		case CMD_TYPE_CHAT:
 			{
 				char payload[MAX_USERNAME + INPUT_BUF_SIZE + 2]; // + 2 worst case w/ max buffer sizes
+				char name[MAX_USERNAME];
+				client_get_username(c, name, sizeof(name));
 
-				int ulen = (int)strlen(c->username) + 1;
+				int ulen = (int)strlen(name) + 1;
 				int mlen = c->input_len + 1;
 
-				memcpy(payload, c->username, ulen);
+				memcpy(payload, name, ulen);
 				memcpy(payload + ulen, c->input_buf, mlen);
 
-				msg_send(c->sock, MSG_CHAT, payload, (uint16_t)(ulen + mlen), 0, c->key);
+				msg_send(c->sock, MSG_CHAT, payload, (uint16_t)(ulen + mlen),
+						0, client_next_seq(c), c->key);
 				break;
 			}
 		case CMD_TYPE_RENAME:
@@ -65,22 +69,29 @@ static void dispatch(client_state_t *c, cmd_t *cmd)
 					render_system(c, "usage: /rename <new_name>");
 					return;
 				}
+				if (strlen(cmd->arg) >= MAX_USERNAME || !text_is_displayable(cmd->arg))
+				{
+					render_system(c, "username invalid");
+					return;
+				}
 
 				char payload[MAX_USERNAME * 2];
-				int olen = (int)strlen(c->username) + 1;
-				memcpy(payload, c->username, olen);
+				char name[MAX_USERNAME];
+				client_get_username(c, name, sizeof(name));
+				int olen = (int)strlen(name) + 1;
+				memcpy(payload, name, olen);
 
 				int nlen = (int)strlen(cmd->arg) + 1;
 				memcpy(payload + olen, cmd->arg, nlen);
 
 				uint16_t len = (uint16_t)(olen + nlen);
 
-				msg_send(c->sock, MSG_RENAME, payload, len, 0, c->key);
+				msg_send(c->sock, MSG_RENAME, payload, len, 0, client_next_seq(c), c->key);
 				break;
 			}
 		case CMD_TYPE_USERS:
 			{
-				msg_send(c->sock, MSG_USER_LIST_REQ, NULL, 0, 0, c->key);
+				msg_send(c->sock, MSG_USER_LIST_REQ, NULL, 0, 0, client_next_seq(c), c->key);
 				break;
 			}
 		case CMD_TYPE_REPLY:
@@ -94,7 +105,8 @@ static void dispatch(client_state_t *c, cmd_t *cmd)
 				memcpy(payload, &cmd->reply_id, sizeof(uint64_t));
 				int mlen = (int)strlen(cmd->msg) + 1;
 				memcpy(payload + sizeof(uint64_t), cmd->msg, mlen);
-				msg_send(c->sock, MSG_REPLY, payload, (uint16_t)(sizeof(uint64_t) + mlen), 0, c->key);
+				msg_send(c->sock, MSG_REPLY, payload, (uint16_t)(sizeof(uint64_t) + mlen),
+						0, client_next_seq(c), c->key);
 				break;
 			}
 		case CMD_TYPE_UPLOAD:
@@ -131,13 +143,14 @@ static void dispatch(client_state_t *c, cmd_t *cmd)
 					return;
 				}
 
-				msg_send(c->sock, MSG_UPLOAD, payload, (uint16_t)(len + 1), 0, c->key);
+				msg_send(c->sock, MSG_UPLOAD, payload, (uint16_t)(len + 1),
+						0, client_next_seq(c), c->key);
 				render_system(c, payload);
 				break;
 			}
 		case CMD_TYPE_QUIT:
 			{
-				c->running = 0;
+				client_running_set(c, 0);
 				break;
 			}
 		case CMD_TYPE_UNKNOWN:
@@ -193,7 +206,7 @@ void input_parse(const char *line, cmd_t *out)
 
 	if ((arg = skip_prefix(line, CMD_RENAME))) {
 		out->type = CMD_TYPE_RENAME;
-		snprintf(out->arg, MAX_USERNAME, "%s", arg);
+		snprintf(out->arg, sizeof(out->arg), "%s", arg);
 		return;
 	}
 
@@ -258,7 +271,7 @@ void input_run(client_state_t *c)
 	INPUT_RECORD rec;
 	DWORD read;
 
-	while (c->running)
+	while (client_running_get(c))
 	{
 		if (!ReadConsoleInput(c->hin, &rec, 1, &read))
 			break;
@@ -288,7 +301,7 @@ void input_run(client_state_t *c)
 		}
 		else if (vk == VK_ESCAPE)
 		{
-			c->running = 0;
+			client_running_set(c, 0);
 		}
 		else if (ch >= 32 && ch < 127)
 		{
@@ -296,7 +309,7 @@ void input_run(client_state_t *c)
 		}
 	}
 #else
-	while (c->running)
+	while (client_running_get(c))
 	{
 		char ch;
 		ssize_t count = read(STDIN_FILENO, &ch, 1);
@@ -321,7 +334,7 @@ void input_run(client_state_t *c)
 		}
 		else if (ch == 3 || ch == 27)
 		{
-			c->running = 0;
+			client_running_set(c, 0);
 		}
 		else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127)
 		{

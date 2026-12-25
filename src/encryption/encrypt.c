@@ -1,8 +1,9 @@
+#include <limits.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
 #else
-#include <limits.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #endif
@@ -31,6 +32,22 @@ static BCRYPT_ALG_HANDLE get_alg(void) {
 	alg = h;
 
 	return alg;
+}
+
+int secure_random(void *dst, size_t len) {
+	if (!dst || len > ULONG_MAX) return 0;
+	if (len == 0) return 1;
+	return BCRYPT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)dst, (ULONG)len,
+				BCRYPT_USE_SYSTEM_PREFERRED_RNG)) ? 1 : 0;
+}
+
+int ct_equal(const void *a, const void *b, size_t len) {
+	const volatile uint8_t *x = (const volatile uint8_t *)a;
+	const volatile uint8_t *y = (const volatile uint8_t *)b;
+	uint8_t diff = 0;
+	for (size_t i = 0; i < len; i++)
+		diff |= (uint8_t)(x[i] ^ y[i]);
+	return diff == 0;
 }
 
 //--============
@@ -90,7 +107,7 @@ size_t encrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 /// @param dstCapacity: Size of destination buffer
 /// @param aad
 /// @param aad_len
-/// @return size_t: Size of decrypted output, 0 on error or auth failure
+/// @return size_t: Size of decrypted output, (size_t)-1 on error or auth failure
 size_t decrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 		void *dst, size_t dstCapacity,
 		const void *aad, size_t aad_len)
@@ -133,6 +150,21 @@ size_t decrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 	return (size_t)out_len;
 }
 #else
+int secure_random(void *dst, size_t len) {
+	if (!dst || len > INT_MAX) return 0;
+	if (len == 0) return 1;
+	return RAND_bytes((unsigned char *)dst, (int)len) == 1 ? 1 : 0;
+}
+
+int ct_equal(const void *a, const void *b, size_t len) {
+	const volatile uint8_t *x = (const volatile uint8_t *)a;
+	const volatile uint8_t *y = (const volatile uint8_t *)b;
+	uint8_t diff = 0;
+	for (size_t i = 0; i < len; i++)
+		diff |= (uint8_t)(x[i] ^ y[i]);
+	return diff == 0;
+}
+
 size_t encrypt_data(const uint8_t *key, const void *src, size_t srcSize,
 		void *dst, size_t dstCapacity,
 		const void *aad, size_t aad_len)

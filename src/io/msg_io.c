@@ -7,12 +7,6 @@
 // -- PRIVATE
 //--============
 
-/// @brief Write n bytes from src into ring at *tail, advancing tail
-/// @param ring
-/// @param tail
-/// @param ring_size
-/// @param src
-/// @param n
 static void ring_write(uint8_t *ring, int *tail, int ring_size, const void *src, int n)
 {
 	const uint8_t *s = src;
@@ -23,33 +17,23 @@ static void ring_write(uint8_t *ring, int *tail, int ring_size, const void *src,
 	}
 }
 
-//--============
-// -- PUBLIC
-//--============
-
-/// @brief Serialize and send a complete framed message over a socket
-/// @param sock: Destination socket
-/// @param type: Protocol opcode
-/// @param payload: Pointer to payload bytes, NULL if empty (MSG_PING, MSG_PONG)
-/// @param len: Payload length in bytes
-/// @param id: Message ID
-/// @param key: 32-byte AES-256-GCM encryption key
-/// @return MSG_OK on success, MSG_ERR_IO on disconnect or send error
-msg_status_t msg_send(socket_t sock, uint8_t type, const void *payload, uint16_t len,
-		uint64_t id, const uint8_t *key)
+/// @brief Build an authenticated frame into raw (header + encrypted payload)
+static msg_status_t msg_build_frame(uint8_t *raw, size_t raw_cap, size_t *raw_len_out,
+		uint8_t type, const void *payload, uint16_t len,
+		uint64_t id, uint32_t seq, const uint8_t *key)
 {
 	if (len > MAX_PAYLOAD) return MSG_ERR_FRAME;
 	if (len > 0 && payload == NULL) return MSG_ERR_FRAME;
+	if (raw_cap < HEADER_SIZE + ENCRYPT_OVERHEAD) return MSG_ERR_FRAME;
 
-	uint8_t buf[HEADER_SIZE + MAX_PAYLOAD + ENCRYPT_OVERHEAD];
-	msg_t *msg = (msg_t *)buf;
+	msg_t *msg = (msg_t *)raw;
 	msg->id = id;
 	msg->type = type;
-	msg->seq = 0;
+	msg->seq = htonl(seq);
 	msg->timestamp = 0;
 
-	uint8_t compressed[MAX_PAYLOAD];
-	uint8_t encrypted[MAX_PAYLOAD + ENCRYPT_OVERHEAD];
+	uint8_t compressed[MAX_WIRE_PAYLOAD];
+	uint8_t encrypted[MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD];
 	const void *pt = NULL;
 	size_t pt_len = 0;
 
@@ -60,45 +44,49 @@ msg_status_t msg_send(socket_t sock, uint8_t type, const void *payload, uint16_t
 	}
 
 	size_t encrypted_len = pt_len + ENCRYPT_OVERHEAD;
-	if (encrypted_len > MAX_PAYLOAD + ENCRYPT_OVERHEAD) return MSG_ERR_FRAME;
+	if (encrypted_len > MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD)
+		return MSG_ERR_FRAME;
+	if (HEADER_SIZE + encrypted_len > raw_cap)
+		return MSG_ERR_FRAME;
 	msg->len = htons((uint16_t)encrypted_len);
 
 	if (encrypt_data(key, pt, pt_len, encrypted, sizeof(encrypted),
-				buf, HEADER_SIZE) != encrypted_len)
+				raw, HEADER_SIZE) != encrypted_len)
 		return MSG_ERR_FRAME;
 
-	memcpy(msg->payload, encrypted, encrypted_len);
-	return write_exact(sock, buf, HEADER_SIZE + (int)encrypted_len) == 0
-		? MSG_OK : MSG_ERR_IO;
+	memcpy(raw + HEADER_SIZE, encrypted, encrypted_len);
+	*raw_len_out = HEADER_SIZE + encrypted_len;
+	return MSG_OK;
 }
 
-/// @brief Read a complete framed message from a socket into buf
-/// @param sock: Source socket
-/// @param buf: Caller-allocated buffer (min: HEADER_SIZE + MAX_PAYLOAD bytes)
-/// @param bufsz: Size of buf in bytes
-/// @param key: 32-byte AES-256-GCM encryption key
-/// @return MSG_OK on success, MSG_ERR_IO on disconnect, MSG_ERR_FRAME on malformed / oversized payload
-msg_status_t msg_recv(socket_t sock, msg_t *buf, size_t bufsz, const uint8_t *key)
+/// @brief Authenticate, decrypt, and decompress a complete raw frame into out
+static msg_status_t msg_decode_frame(const uint8_t *raw, size_t raw_len,
+		msg_t *out, size_t outsz, const uint8_t *key)
 {
-	if (bufsz < HEADER_SIZE + MAX_PAYLOAD) return MSG_ERR_FRAME;
-	if (read_exact(sock, buf, HEADER_SIZE) != 0) return MSG_ERR_IO;
+	if (!raw || !out || !key || outsz < HEADER_SIZE + MAX_PAYLOAD)
+		return MSG_ERR_FRAME;
+	if (raw_len < HEADER_SIZE + ENCRYPT_OVERHEAD ||
+			raw_len > HEADER_SIZE + MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD)
+		return MSG_ERR_FRAME;
 
-	uint16_t payload_len = ntohs(buf->len);
-	if (payload_len < ENCRYPT_OVERHEAD) return MSG_ERR_FRAME;
-	if (payload_len > MAX_PAYLOAD + ENCRYPT_OVERHEAD) return MSG_ERR_FRAME;
-	if (payload_len > bufsz - HEADER_SIZE) return MSG_ERR_FRAME;
-	if (read_exact(sock, buf->payload, payload_len) != 0) return MSG_ERR_IO;
+	uint16_t be_len = 0;
+	memcpy(&be_len, raw + MSG_LEN_OFFSET, sizeof(be_len));
+	uint16_t payload_len = ntohs(be_len);
+	if (payload_len < ENCRYPT_OVERHEAD ||
+			payload_len != raw_len - HEADER_SIZE ||
+			payload_len > MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD)
+		return MSG_ERR_FRAME;
 
-	uint8_t decrypted[MAX_PAYLOAD];
-	size_t decrypted_len = decrypt_data(key, buf->payload, payload_len,
-			decrypted, sizeof(decrypted),
-			buf, HEADER_SIZE);
+	uint8_t decrypted[MAX_WIRE_PAYLOAD];
+	size_t decrypted_len = decrypt_data(key, raw + HEADER_SIZE, payload_len,
+			decrypted, sizeof(decrypted), raw, HEADER_SIZE);
 	if (decrypted_len == (size_t)-1)
 		return MSG_ERR_FRAME;
 
+	memcpy(out, raw, HEADER_SIZE);
 	if (decrypted_len == 0) {
-		memset(buf->payload, 0, 1);
-		buf->len = 0;
+		memset(out->payload, 0, 1);
+		out->len = 0;
 		return MSG_OK;
 	}
 
@@ -108,72 +96,112 @@ msg_status_t msg_recv(socket_t sock, msg_t *buf, size_t bufsz, const uint8_t *ke
 	if (decompressed_len == 0)
 		return MSG_ERR_FRAME;
 
-	memcpy(buf->payload, decompressed, decompressed_len);
+	memcpy(out->payload, decompressed, decompressed_len);
 	if (decompressed_len < MAX_PAYLOAD)
-		buf->payload[decompressed_len] = '\0';
-	buf->len = htons((uint16_t)decompressed_len);
+		out->payload[decompressed_len] = '\0';
+	out->len = htons((uint16_t)decompressed_len);
 	return MSG_OK;
 }
 
-/// @brief Serialize and enqueue a framed message into a client ring buffer (non-blocking, no send())
-/// @param ring: Ring buffer
-/// @param head: Read cursor
-/// @param tail: Write cursor
-/// @param pending: Bytes pending in ring
-/// @param ring_size: Total ring capacity in bytes
-/// @param type: Protocol opcode
-/// @param payload: Pointer to payload bytes, NULL if empty
-/// @param len: Payload length in bytes
-/// @param id: Message ID
-/// @param key: 32-byte AES-256-GCM encryption key
-/// @return MSG_OK on success, MSG_ERR_FRAME on bad args, MSG_ERR_FULL if ring lacks space
-msg_status_t msg_enqueue(uint8_t *ring, int *head, int *tail, int *pending,
-		int ring_size, uint8_t type, const void *payload, uint16_t len,
-		uint64_t id, const uint8_t *key)
+//--============
+// -- PUBLIC
+//--============
+
+msg_status_t msg_send(socket_t sock, uint8_t type, const void *payload, uint16_t len,
+		uint64_t id, uint32_t seq, const uint8_t *key)
 {
-	if (len > MAX_PAYLOAD) return MSG_ERR_FRAME;
-	if (len > 0 && payload == NULL) return MSG_ERR_FRAME;
+	if (!key) return MSG_ERR_FRAME;
+	uint8_t raw[HEADER_SIZE + MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD];
+	size_t raw_len = 0;
+	msg_status_t s = msg_build_frame(raw, sizeof(raw), &raw_len, type, payload,
+			len, id, seq, key);
+	if (s != MSG_OK)
+		return s;
 
-	uint8_t compressed[MAX_PAYLOAD];
-	uint8_t encrypted[MAX_PAYLOAD + ENCRYPT_OVERHEAD];
-	const void *pt = NULL;
-	size_t pt_len = 0;
+	return write_exact(sock, raw, raw_len) == IO_OK ? MSG_OK : MSG_ERR_IO;
+}
 
-	if (len > 0) {
-		pt_len = compress_data(payload, len, compressed, sizeof(compressed));
-		if (pt_len == 0) return MSG_ERR_FRAME;
-		pt = compressed;
-	}
+msg_status_t msg_recv(socket_t sock, msg_t *buf, size_t bufsz, const uint8_t *key)
+{
+	if (!buf || !key || bufsz < HEADER_SIZE + MAX_PAYLOAD)
+		return MSG_ERR_FRAME;
+	if (read_exact(sock, buf, HEADER_SIZE) != IO_OK)
+		return MSG_ERR_IO;
 
-	size_t encrypted_len = pt_len + ENCRYPT_OVERHEAD;
-	if (ring_size - *pending < (int)(HEADER_SIZE + encrypted_len))
-		return MSG_ERR_FULL;
-
-	uint8_t hdr[HEADER_SIZE];
-	msg_t *h = (msg_t *)hdr;
-	h->id = id;
-	h->type = type;
-	h->len = htons((uint16_t)encrypted_len);
-	h->seq = 0;
-	h->timestamp = 0;
-
-	if (encrypt_data(key, pt, pt_len, encrypted, sizeof(encrypted),
-				hdr, HEADER_SIZE) != encrypted_len)
+	uint16_t payload_len = ntohs(buf->len);
+	if (payload_len < ENCRYPT_OVERHEAD ||
+			payload_len > MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD)
 		return MSG_ERR_FRAME;
 
-	ring_write(ring, tail, ring_size, hdr, (int)HEADER_SIZE);
-	ring_write(ring, tail, ring_size, encrypted, (int)encrypted_len);
-	*pending += (int)(HEADER_SIZE + encrypted_len);
+	uint8_t raw[HEADER_SIZE + MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD];
+	memcpy(raw, buf, HEADER_SIZE);
+	if (read_exact(sock, raw + HEADER_SIZE, payload_len) != IO_OK)
+		return MSG_ERR_IO;
+
+	return msg_decode_frame(raw, HEADER_SIZE + (size_t)payload_len, buf, bufsz, key);
+}
+
+msg_status_t msg_recv_stream(socket_t sock, msg_rx_t *rx, msg_t *out, size_t outsz, const uint8_t *key)
+{
+	if (!rx || !out || !key || outsz < HEADER_SIZE + MAX_PAYLOAD)
+		return MSG_ERR_FRAME;
+	if (rx->need == 0) {
+		rx->have = 0;
+		rx->need = HEADER_SIZE;
+		rx->header_parsed = 0;
+	}
+
+	while (rx->have < rx->need) {
+		int r = socket_recv(sock, (char *)rx->raw + rx->have,
+				(int)(rx->need - rx->have), 0);
+		if (r == SOCKET_ERROR) {
+			return socket_would_block(socket_last_error()) ? MSG_AGAIN : MSG_ERR_IO;
+		}
+		if (r == 0)
+			return MSG_ERR_IO;
+		rx->have += (size_t)r;
+
+		if (!rx->header_parsed && rx->have >= HEADER_SIZE) {
+			uint16_t be_len = 0;
+			memcpy(&be_len, rx->raw + MSG_LEN_OFFSET, sizeof(be_len));
+			uint16_t payload_len = ntohs(be_len);
+			if (payload_len < ENCRYPT_OVERHEAD ||
+					payload_len > MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD)
+				return MSG_ERR_FRAME;
+			rx->need = HEADER_SIZE + (size_t)payload_len;
+			rx->header_parsed = 1;
+		}
+	}
+
+	msg_status_t s = msg_decode_frame(rx->raw, rx->have, out, outsz, key);
+	rx->have = 0;
+	rx->need = HEADER_SIZE;
+	rx->header_parsed = 0;
+	return s;
+}
+
+msg_status_t msg_enqueue(uint8_t *ring, int *head, int *tail, int *pending,
+		int ring_size, uint8_t type, const void *payload, uint16_t len,
+		uint64_t id, uint32_t seq, const uint8_t *key)
+{
+	if (!key || !ring || !head || !tail || !pending || ring_size <= 0 || *pending < 0)
+		return MSG_ERR_FRAME;
+
+	uint8_t raw[HEADER_SIZE + MAX_WIRE_PAYLOAD + ENCRYPT_OVERHEAD];
+	size_t raw_len = 0;
+	msg_status_t s = msg_build_frame(raw, sizeof(raw), &raw_len, type, payload,
+			len, id, seq, key);
+	if (s != MSG_OK)
+		return s;
+
+	if (ring_size - *pending < (int)raw_len)
+		return MSG_ERR_FULL;
+
+	ring_write(ring, tail, ring_size, raw, (int)raw_len);
+	*pending += (int)raw_len;
 	return MSG_OK;
 }
 
-/// @brief Drain as much of the ring as possible via non-blocking send()
-/// @param sock: Destination socket
-/// @param ring: Ring buffer
-/// @param head: Read cursor
-/// @param pending: Bytes pending in ring
-/// @param ring_size: Total ring capacity in bytes
-/// @return MSG_OK on full drain, MSG_AGAIN on EWOULDBLOCK, MSG_ERR_IO on disconnect or error
 msg_status_t msg_flush(socket_t sock, uint8_t *ring, int *head, int *pending, int ring_size)
 {
 	while (*pending > 0) {
@@ -184,6 +212,8 @@ msg_status_t msg_flush(socket_t sock, uint8_t *ring, int *head, int *pending, in
 		if (s == SOCKET_ERROR) {
 			return socket_would_block(socket_last_error()) ? MSG_AGAIN : MSG_ERR_IO;
 		}
+		if (s == 0)
+			return MSG_ERR_IO;
 
 		*head = (*head + s) % ring_size;
 		*pending -= s;

@@ -5,20 +5,19 @@
 #include "./input/input.h"
 #include "./rendering/render.h"
 #include "../keys/key_exchange.h"
+#include "../utils/text_sanitize.h"
+#include "../utils/upload_url.h"
 
 //--============
 // -- PRIVATE
 //--============
 
 /// @brief Cache message for reply
-/// @param c
-/// @param id
-/// @param username
-/// @param text
 static void cache_message(client_state_t *c, uint64_t id, const char *username, const char *text)
 {
 	cached_msg_t *e = &c->msg_cache[c->msg_cache_next % MSG_CACHE_SIZE];
 	e->id = id;
+	e->valid = 1;
 
 	snprintf(e->username, MAX_USERNAME, "%s", username);
 	snprintf(e->text, MSG_CACHE_SNIP, "%s", text);
@@ -27,13 +26,12 @@ static void cache_message(client_state_t *c, uint64_t id, const char *username, 
 }
 
 /// @brief Get from cache
-/// @param c
-/// @param id
-/// @return const cached_msg_t
 static const cached_msg_t *cache_lookup(client_state_t *c, uint64_t id)
 {
+	if (id == 0)
+		return NULL;
 	for (int i = 0; i < MSG_CACHE_SIZE; i++) {
-		if (c->msg_cache[i].id == id)
+		if (c->msg_cache[i].valid && c->msg_cache[i].id == id)
 			return &c->msg_cache[i];
 	}
 
@@ -41,8 +39,6 @@ static const cached_msg_t *cache_lookup(client_state_t *c, uint64_t id)
 }
 
 /// @brief Poll webpage proxy while the client is running
-/// @param arg
-/// @return DWORD
 #ifdef _WIN32
 static DWORD WINAPI proxy_thread(void *arg)
 #else
@@ -51,7 +47,7 @@ static void *proxy_thread(void *arg)
 {
 	client_state_t *c = (client_state_t *)arg;
 
-	while (c->running)
+	while (client_running_get(c))
 		webpage_proxy_poll();
 
 #ifdef _WIN32
@@ -62,8 +58,6 @@ static void *proxy_thread(void *arg)
 }
 
 /// @brief Handle client state
-/// @param arg
-/// @return DWORD
 #ifdef _WIN32
 static DWORD WINAPI recv_thread(void *arg)
 #else
@@ -74,15 +68,23 @@ static void *recv_thread(void *arg)
 	uint8_t buf[HEADER_SIZE + MAX_PAYLOAD];
 	msg_t *msg = (msg_t *)buf;
 
-	while (c->running)
+	while (client_running_get(c))
 	{
 		if (msg_recv(c->sock, msg, sizeof(buf), c->key) != MSG_OK)
 		{
-			if (c->running)
+			if (client_running_get(c))
 				render_system(c, "disconnected from server");
-			c->running = 0;
+			client_running_set(c, 0);
 			break;
 		}
+
+		uint32_t seq = ntohl(msg->seq);
+		if (seq != c->rx_seq + 1) {
+			render_system(c, "replay or out-of-order frame rejected");
+			client_running_set(c, 0);
+			break;
+		}
+		c->rx_seq = seq;
 
 		const size_t plen = ntohs(msg->len);
 
@@ -130,8 +132,10 @@ static void *recv_thread(void *arg)
 						break;
 					if (payload_get_cstr(msg->payload + used, plen - used, &new_name) == 0)
 						break;
-					if (strncmp(old_name, c->username, MAX_USERNAME) == 0)
-						snprintf(c->username, MAX_USERNAME, "%s", new_name);
+					char current[MAX_USERNAME];
+					client_get_username(c, current, sizeof(current));
+					if (strncmp(old_name, current, MAX_USERNAME) == 0)
+						client_set_username(c, new_name);
 					char notice[MAX_USERNAME * 2 + 16];
 					snprintf(notice, sizeof(notice), "%s renamed to %s", old_name, new_name);
 					render_system(c, notice);
@@ -186,7 +190,10 @@ static void *recv_thread(void *arg)
 					const char *text = NULL;
 					if (payload_get_cstr(msg->payload, plen, &text) == 0)
 						break;
-					render_system(c, text);
+					if (upload_url_is_valid(msg->payload, plen))
+						render_system(c, text);
+					else
+						render_system(c, "rejected invalid file link");
 					break;
 				}
 			case MSG_PONG:
@@ -214,17 +221,39 @@ static void *recv_thread(void *arg)
 // -- PUBLIC
 //--============
 
-/// @brief Connect to server, perform MSG_JOIN handshake
-/// @param c: Caller-allocated client state
-/// @param host: Server IP or hostname
-/// @param port: Server port
-/// @param username: Desired username
-/// @return MSG_OK on success
-msg_status_t client_connect(client_state_t *c, const char *host, uint16_t port, const char *username)
+void client_set_username(client_state_t *c, const char *username)
+{
+	render_lock(c);
+	snprintf(c->username, MAX_USERNAME, "%s", username);
+	render_unlock(c);
+}
+
+void client_get_username(client_state_t *c, char *dst, size_t dst_size)
+{
+	render_lock(c);
+	snprintf(dst, dst_size, "%s", c->username);
+	render_unlock(c);
+}
+
+uint32_t client_next_seq(client_state_t *c)
+{
+	return ++c->send_seq;
+}
+
+msg_status_t client_connect(client_state_t *c, const char *host, uint16_t port,
+		const char *username, const uint8_t *psk, size_t psk_len)
 {
 	memset(c, 0, sizeof(client_state_t));
 	c->sock = SOCKET_INVALID;
-	c->running = 1;
+	client_running_set(c, 1);
+
+	if (!psk || psk_len == 0 || psk_len > KX_MAX_PSK_LEN ||
+			!username || strlen(username) >= MAX_USERNAME ||
+			!text_is_displayable(username))
+	{
+		fprintf(stderr, "[client]: invalid username or LOCUS_PSK\n");
+		return MSG_ERR_FRAME;
+	}
 
 	if (socket_init() != 0)
 	{
@@ -261,16 +290,16 @@ msg_status_t client_connect(client_state_t *c, const char *host, uint16_t port, 
 		return MSG_ERR_IO;
 	}
 
-	if (key_exchange(c->sock, c->key, 0) != 0)
+	if (key_exchange_blocking(c->sock, c->key, 0, psk, psk_len) != 0)
 	{
-		fprintf(stderr, "[client]: key exchange failed\n");
+		fprintf(stderr, "[client]: authenticated key exchange failed\n");
 		socket_close(c->sock);
 		socket_cleanup();
 		return MSG_ERR_IO;
 	}
 
 	uint16_t ulen = (uint16_t)(strlen(username) + 1);
-	if (msg_send(c->sock, MSG_JOIN, username, ulen, 0, c->key) != MSG_OK)
+	if (msg_send(c->sock, MSG_JOIN, username, ulen, 0, client_next_seq(c), c->key) != MSG_OK)
 	{
 		fprintf(stderr, "[client]: MSG_JOIN failed\n");
 		socket_close(c->sock);
@@ -288,15 +317,27 @@ msg_status_t client_connect(client_state_t *c, const char *host, uint16_t port, 
 		return MSG_ERR_IO;
 	}
 
+	const size_t plen = ntohs(msg->len);
+	if (ntohl(msg->seq) != c->rx_seq + 1) {
+		fprintf(stderr, "[client]: unexpected handshake sequence\n");
+		socket_close(c->sock);
+		socket_cleanup();
+		return MSG_ERR_IO;
+	}
+	c->rx_seq = ntohl(msg->seq);
+
 	if (msg->type == MSG_ERROR)
 	{
-		fprintf(stderr, "[client]: join rejected: 0x%02X\n", (uint8_t)msg->payload[0]);
+		fprintf(stderr, "[client]: join rejected: 0x%02X\n",
+				plen >= 1 ? (uint8_t)msg->payload[0] : 0);
 		socket_close(c->sock);
 		socket_cleanup();
 		return MSG_ERR_IO;
 	}
 
-	if (msg->type != MSG_WELCOME)
+	const char *welcome = NULL;
+	if (msg->type != MSG_WELCOME ||
+			payload_get_cstr(msg->payload, plen, &welcome) == 0)
 	{
 		fprintf(stderr, "[client]: unexpected opcode: 0x%02X\n", msg->type);
 		socket_close(c->sock);
@@ -305,12 +346,10 @@ msg_status_t client_connect(client_state_t *c, const char *host, uint16_t port, 
 	}
 
 	snprintf(c->username, MAX_USERNAME, "%s", username);
-	snprintf(c->session_id, MAX_SESSION_ID, "%s", msg->payload);
+	snprintf(c->session_id, MAX_SESSION_ID, "%s", welcome);
 	return MSG_OK;
 }
 
-/// @brief Launch recieved + input threads, block until exit
-/// @param c: Connected client state
 void client_run(client_state_t *c)
 {
 #ifdef _WIN32
@@ -320,14 +359,14 @@ void client_run(client_state_t *c)
 	if (c->render_mutex == NULL)
 	{
 		fprintf(stderr, "[client]: failed to create render mutex\n");
-		c->running = 0;
+		client_running_set(c, 0);
 		return;
 	}
 #else
 	if (pthread_mutex_init(&c->render_mutex, NULL) != 0)
 	{
 		fprintf(stderr, "[client]: failed to initialize render mutex\n");
-		c->running = 0;
+		client_running_set(c, 0);
 		return;
 	}
 #endif
@@ -341,7 +380,7 @@ void client_run(client_state_t *c)
 	if (recv_handle == NULL)
 	{
 		render_system(c, "failed to create recv thread");
-		c->running = 0;
+		client_running_set(c, 0);
 		return;
 	}
 
@@ -349,7 +388,7 @@ void client_run(client_state_t *c)
 	if (proxy_handle == NULL)
 	{
 		render_system(c, "failed to create proxy thread");
-		c->running = 0;
+		client_running_set(c, 0);
 		WaitForSingleObject(recv_handle, 2000);
 		CloseHandle(recv_handle);
 		return;
@@ -357,7 +396,7 @@ void client_run(client_state_t *c)
 
 	input_run(c);
 
-	c->running = 0;
+	client_running_set(c, 0);
 	socket_shutdown(c->sock);
 	WaitForSingleObject(recv_handle, 2000);
 	WaitForSingleObject(proxy_handle, 2000);
@@ -370,7 +409,7 @@ void client_run(client_state_t *c)
 	if (pthread_create(&recv, NULL, recv_thread, c) != 0)
 	{
 		render_system(c, "failed to create recv thread");
-		c->running = 0;
+		client_running_set(c, 0);
 		render_cleanup(c);
 		return;
 	}
@@ -378,7 +417,7 @@ void client_run(client_state_t *c)
 	if (pthread_create(&proxy, NULL, proxy_thread, c) != 0)
 	{
 		render_system(c, "failed to create proxy thread");
-		c->running = 0;
+		client_running_set(c, 0);
 		socket_shutdown(c->sock);
 		pthread_join(recv, NULL);
 		render_cleanup(c);
@@ -387,7 +426,7 @@ void client_run(client_state_t *c)
 
 	input_run(c);
 
-	c->running = 0;
+	client_running_set(c, 0);
 	socket_shutdown(c->sock);
 
 	pthread_join(recv, NULL);
@@ -397,13 +436,14 @@ void client_run(client_state_t *c)
 	render_cleanup(c);
 }
 
-/// @brief Send MSG_LEAVE, restore terminal, close socket
-/// @param c: Client state
 void client_disconnect(client_state_t *c)
 {
 	if (c->sock != SOCKET_INVALID)
 	{
-		msg_send(c->sock, MSG_LEAVE, c->username, (uint16_t)(strlen(c->username) + 1), 0, c->key);
+		char name[MAX_USERNAME];
+		client_get_username(c, name, sizeof(name));
+		msg_send(c->sock, MSG_LEAVE, name, (uint16_t)(strlen(name) + 1),
+				0, client_next_seq(c), c->key);
 		socket_close(c->sock);
 		c->sock = SOCKET_INVALID;
 	}

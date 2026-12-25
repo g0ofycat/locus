@@ -6,7 +6,7 @@
 // -- CONSTS
 //--============
 
-#define COMPRESSION_LEVEL 11
+#define COMPRESSION_LEVEL 3
 
 //--============
 // -- PUBLIC

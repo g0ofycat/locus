@@ -12,6 +12,7 @@
 /// @param input
 /// @return char*
 extern "C" char* parse_message_c(const char* input) {
+	if (!input) return nullptr;
 	std::string text(input);
 
 	std::regex strike("~~([^~]+?)~~");
